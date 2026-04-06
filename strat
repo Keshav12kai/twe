@@ -1,0 +1,448 @@
+// =============================================================================
+// MNQ PROP FIRM EVAL STRATEGY v2.2
+// Regime-Adaptive: Mean Reversion + Trend Following
+// Target: $3,000 | Max DD: $2,000 | MNQ ($2/point)
+// =============================================================================
+
+//@version=5
+strategy("MNQ Eval Strategy v2.2", overlay=true, initial_capital=100000,
+         default_qty_type=strategy.fixed, default_qty_value=3,
+         commission_type=strategy.commission.cash_per_contract, commission_value=0.62,
+         slippage=1, pyramiding=0, calc_on_every_tick=false,
+         process_orders_on_close=true)
+
+// =============================================================================
+// INPUTS
+// =============================================================================
+
+// Regime Detection (15m logic applied on current TF)
+grp_regime = "═══ REGIME DETECTION ═══"
+i_regime_lookback = input.int(25, "Regime Lookback", minval=10, maxval=50, group=grp_regime)
+i_er_mr_thresh = input.float(0.25, "ER: Mean Revert Threshold", step=0.05, group=grp_regime)
+i_er_tr_thresh = input.float(0.45, "ER: Trend Threshold", step=0.05, group=grp_regime)
+i_regime_score_min = input.float(3.0, "Min Score for Classification", step=0.5, group=grp_regime)
+
+// Mean Reversion Signals
+grp_mr = "═══ MEAN REVERSION ═══"
+i_vwap_z_thresh = input.float(1.2, "VWAP Z-Score Threshold", step=0.1, group=grp_mr)
+i_rsi_os = input.int(35, "RSI Oversold", group=grp_mr)
+i_rsi_ob = input.int(65, "RSI Overbought", group=grp_mr)
+i_bb_period = input.int(20, "Bollinger Period", group=grp_mr)
+i_bb_std = input.float(2.0, "Bollinger Std Dev", step=0.1, group=grp_mr)
+i_mr_stop = input.float(7.0, "MR Stop (points)", step=0.5, group=grp_mr)
+i_mr_target = input.float(11.0, "MR Target (points)", step=0.5, group=grp_mr)
+i_mr_trail_act = input.float(6.0, "MR Trail Activation", step=0.5, group=grp_mr)
+
+// Trend Signals
+grp_tr = "═══ TREND FOLLOWING ═══"
+i_ema_fast = input.int(8, "EMA Fast", group=grp_tr)
+i_ema_mid = input.int(21, "EMA Mid", group=grp_tr)
+i_ema_slow = input.int(55, "EMA Slow", group=grp_tr)
+i_pullback_pct = input.float(0.3, "Pullback % to EMA", step=0.05, group=grp_tr)
+i_tr_stop = input.float(10.0, "Trend Stop (points)", step=0.5, group=grp_tr)
+i_tr_target = input.float(25.0, "Trend Target (points)", step=0.5, group=grp_tr)
+i_tr_trail_act = input.float(10.0, "Trend Trail Activation", step=0.5, group=grp_tr)
+
+// Risk Management
+grp_risk = "═══ RISK MANAGEMENT ═══"
+i_trail_dist = input.float(4.0, "Trailing Stop Distance (pts)", step=0.5, group=grp_risk)
+i_max_consec_loss = input.int(3, "Max Consecutive Losses", group=grp_risk)
+i_min_bars_between = input.int(3, "Min Bars Between Trades", group=grp_risk)
+
+// Session Filter
+grp_sess = "═══ SESSION FILTER ═══"
+i_use_session = input.bool(true, "Enable Session Filter", group=grp_sess)
+i_sess_start1 = input.session("0930-1000", "Open Session (ET)", group=grp_sess)
+i_sess_start2 = input.session("1000-1400", "Midday Session (ET)", group=grp_sess)
+i_sess_start3 = input.session("1400-1600", "Close Session (ET)", group=grp_sess)
+
+// Visual
+grp_vis = "═══ VISUALS ═══"
+i_show_regime = input.bool(true, "Show Regime Background", group=grp_vis)
+i_show_vwap = input.bool(true, "Show VWAP + Bands", group=grp_vis)
+i_show_emas = input.bool(true, "Show EMAs", group=grp_vis)
+i_show_signals = input.bool(true, "Show Entry Signals", group=grp_vis)
+i_show_table = input.bool(true, "Show Stats Table", group=grp_vis)
+
+// =============================================================================
+// REGIME DETECTION
+// =============================================================================
+
+// --- Efficiency Ratio ---
+f_efficiency_ratio(_src, _len) =>
+    net_change = math.abs(_src - _src[_len])
+    sum_changes = 0.0
+    for j = 0 to _len - 1
+        sum_changes += math.abs(_src[j] - _src[j + 1])
+    sum_changes > 0 ? net_change / sum_changes : 0.0
+
+er = f_efficiency_ratio(close, i_regime_lookback)
+
+// --- Simplified Hurst via Autocorrelation of Returns ---
+// (True Hurst is too complex for Pine; autocorrelation is a good proxy)
+f_autocorr(_src, _len, _lag) =>
+    returns = array.new_float(0)
+    for j = 0 to _len - 1
+        array.push(returns, _src[j] - _src[j + 1])
+    if array.size(returns) < _lag + 2
+        0.0
+    else
+        r1 = array.new_float(0)
+        r2 = array.new_float(0)
+        for j = 0 to array.size(returns) - _lag - 1
+            array.push(r1, array.get(returns, j))
+            array.push(r2, array.get(returns, j + _lag))
+        n = array.size(r1)
+        if n < 3
+            0.0
+        else
+            mean1 = array.avg(r1)
+            mean2 = array.avg(r2)
+            cov = 0.0
+            var1 = 0.0
+            var2 = 0.0
+            for j = 0 to n - 1
+                d1 = array.get(r1, j) - mean1
+                d2 = array.get(r2, j) - mean2
+                cov += d1 * d2
+                var1 += d1 * d1
+                var2 += d2 * d2
+            denom = math.sqrt(var1 * var2)
+            denom > 0 ? cov / denom : 0.0
+
+autocorr = f_autocorr(close, i_regime_lookback, 1)
+
+// --- ATR Ratio ---
+atr_fast = ta.atr(5)
+atr_slow = ta.atr(20)
+atr_ratio = atr_slow > 0 ? atr_fast / atr_slow : 1.0
+
+// --- Regime Scoring ---
+mr_score = 0.0
+tr_score = 0.0
+
+// Efficiency Ratio scoring
+mr_score += er < 0.25 ? 2.0 : er < 0.40 ? 1.0 : 0.0
+tr_score += er > 0.45 ? 2.0 : er > 0.35 ? 1.0 : 0.0
+
+// Autocorrelation scoring (proxy for Hurst)
+mr_score += autocorr < -0.10 ? 3.0 : autocorr < -0.03 ? 1.5 : 0.0
+tr_score += autocorr > 0.10 ? 3.0 : autocorr > 0.03 ? 1.5 : 0.0
+
+// ATR ratio scoring
+mr_score += atr_ratio < 0.80 ? 1.5 : 0.0
+tr_score += atr_ratio > 1.20 ? 1.5 : atr_ratio > 1.05 ? 0.75 : 0.0
+
+// Classification
+is_mean_revert = mr_score >= i_regime_score_min and mr_score > tr_score + 1.0
+is_trending = tr_score >= i_regime_score_min and tr_score > mr_score + 1.0
+is_choppy = not is_mean_revert and not is_trending
+
+// Regime as integer: 1=MR, 2=Trend, 0=Choppy
+regime = is_mean_revert ? 1 : is_trending ? 2 : 0
+
+// =============================================================================
+// VWAP CALCULATION (Intraday)
+// =============================================================================
+
+var float cum_vol = 0.0
+var float cum_tp_vol = 0.0
+var float cum_tp2_vol = 0.0
+
+is_new_day = ta.change(time("D")) != 0
+if is_new_day
+    cum_vol := 0.0
+    cum_tp_vol := 0.0
+    cum_tp2_vol := 0.0
+
+tp = (high + low + close) / 3.0
+cum_vol += volume
+cum_tp_vol += tp * volume
+cum_tp2_vol += tp * tp * volume
+
+vwap_val = cum_vol > 0 ? cum_tp_vol / cum_vol : close
+vwap_var = cum_vol > 0 ? math.max(cum_tp2_vol / cum_vol - vwap_val * vwap_val, 0) : 0.0
+vwap_std = math.sqrt(vwap_var)
+vwap_z = vwap_std > 0.01 ? (close - vwap_val) / vwap_std : 0.0
+
+vwap_upper1 = vwap_val + vwap_std * 1.5
+vwap_lower1 = vwap_val - vwap_std * 1.5
+vwap_upper2 = vwap_val + vwap_std * 2.0
+vwap_lower2 = vwap_val - vwap_std * 2.0
+
+// =============================================================================
+// SIGNAL INDICATORS
+// =============================================================================
+
+// RSI
+rsi_val = ta.rsi(close, 14)
+rsi_fast = ta.rsi(close, 7)
+
+// Bollinger Bands
+[bb_mid, bb_upper, bb_lower] = ta.bb(close, i_bb_period, i_bb_std)
+
+// EMAs
+ema_fast = ta.ema(close, i_ema_fast)
+ema_mid = ta.ema(close, i_ema_mid)
+ema_slow = ta.ema(close, i_ema_slow)
+
+// Rate of Change
+roc_val = ta.roc(close, 10)
+
+// =============================================================================
+// SESSION FILTER
+// =============================================================================
+
+in_open = not na(time(timeframe.period, i_sess_start1, "America/New_York"))
+in_midday = not na(time(timeframe.period, i_sess_start2, "America/New_York"))
+in_close = not na(time(timeframe.period, i_sess_start3, "America/New_York"))
+in_session = i_use_session ? (in_open or in_midday or in_close) : true
+
+// =============================================================================
+// MEAN REVERSION SIGNALS
+// =============================================================================
+
+// MR LONG conditions
+mr_long_z = vwap_z < -i_vwap_z_thresh
+mr_long_rsi = rsi_val < i_rsi_os
+mr_long_bb = close <= bb_lower or close <= bb_lower + (bb_mid - bb_lower) * 0.1
+mr_long_extra = rsi_fast < 25 or (close > close[1] and close[1] < close[2])
+
+mr_long_conf = 0.0
+mr_long_conf += mr_long_z ? math.min(0.30, (math.abs(vwap_z) - 0.8) * 0.15) : 0.0
+mr_long_conf += rsi_val < 35 ? 0.20 : rsi_val < 45 ? 0.10 : 0.0
+mr_long_conf += close <= bb_lower ? 0.15 : mr_long_bb ? 0.08 : 0.0
+mr_long_conf += rsi_fast < 25 ? 0.15 : 0.0
+mr_long_conf += close > close[1] and close[1] < close[2] ? 0.10 : 0.0
+
+mr_long = is_mean_revert and mr_long_z and mr_long_conf >= 0.25
+
+// MR SHORT conditions
+mr_short_z = vwap_z > i_vwap_z_thresh
+mr_short_rsi = rsi_val > i_rsi_ob
+mr_short_bb = close >= bb_upper or close >= bb_upper - (bb_upper - bb_mid) * 0.1
+mr_short_extra = rsi_fast > 75 or (close < close[1] and close[1] > close[2])
+
+mr_short_conf = 0.0
+mr_short_conf += mr_short_z ? math.min(0.30, (vwap_z - 0.8) * 0.15) : 0.0
+mr_short_conf += rsi_val > 65 ? 0.20 : rsi_val > 55 ? 0.10 : 0.0
+mr_short_conf += close >= bb_upper ? 0.15 : mr_short_bb ? 0.08 : 0.0
+mr_short_conf += rsi_fast > 75 ? 0.15 : 0.0
+mr_short_conf += close < close[1] and close[1] > close[2] ? 0.10 : 0.0
+
+mr_short = is_mean_revert and mr_short_z and mr_short_conf >= 0.25
+
+// =============================================================================
+// TREND SIGNALS
+// =============================================================================
+
+// EMA alignment
+ema_bull = ema_fast > ema_mid and ema_mid > ema_slow
+ema_bear = ema_fast < ema_mid and ema_mid < ema_slow
+
+// Pullback detection
+dist_to_fast_pct = math.abs(close - ema_fast) / close * 100
+dist_to_mid_pct = math.abs(close - ema_mid) / close * 100
+
+pullback_to_fast = dist_to_fast_pct < i_pullback_pct
+pullback_to_mid = dist_to_mid_pct < 0.5
+
+// Trend LONG
+tr_long_conf = 0.0
+tr_long_conf += ema_bull and (pullback_to_fast or pullback_to_mid) ? 0.30 : 0.0
+tr_long_conf += pullback_to_fast and close > ema_fast ? 0.15 : 0.0
+tr_long_conf += roc_val > 0.1 ? 0.15 : 0.0
+tr_long_conf += (ema_fast - ema_slow) / ema_slow * 100 > 0.2 ? 0.10 : 0.0
+// Higher low check
+tr_long_conf += low > ta.lowest(low, 5)[1] ? 0.10 : 0.0
+
+tr_long = is_trending and ema_bull and (pullback_to_fast or pullback_to_mid) and tr_long_conf >= 0.35
+
+// Trend SHORT
+tr_short_conf = 0.0
+tr_short_conf += ema_bear and (pullback_to_fast or pullback_to_mid) ? 0.30 : 0.0
+tr_short_conf += pullback_to_fast and close < ema_fast ? 0.15 : 0.0
+tr_short_conf += roc_val < -0.1 ? 0.15 : 0.0
+tr_short_conf += (ema_slow - ema_fast) / ema_slow * 100 > 0.2 ? 0.10 : 0.0
+// Lower high check
+tr_short_conf += high < ta.highest(high, 5)[1] ? 0.10 : 0.0
+
+tr_short = is_trending and ema_bear and (pullback_to_fast or pullback_to_mid) and tr_short_conf >= 0.35
+
+// =============================================================================
+// TRADE MANAGEMENT
+// =============================================================================
+
+// Track consecutive losses and bars since last trade
+var int consec_losses = 0
+var int bars_since_trade = 999
+bars_since_trade += 1
+
+circuit_breaker = consec_losses >= i_max_consec_loss
+can_trade = in_session and not circuit_breaker and bars_since_trade >= i_min_bars_between
+
+// Determine current signal confidence for labeling
+signal_conf = mr_long ? mr_long_conf : mr_short ? mr_short_conf : tr_long ? tr_long_conf : tr_short ? tr_short_conf : 0.0
+
+// =============================================================================
+// STRATEGY ENTRIES
+// =============================================================================
+
+// Mean Reversion entries
+if mr_long and can_trade and strategy.position_size == 0
+    stop_price = close - i_mr_stop
+    target_price = close + i_mr_target
+    strategy.entry("MR_Long", strategy.long)
+    strategy.exit("MR_L_Exit", "MR_Long", stop=stop_price, limit=target_price,
+                  trail_points=i_mr_trail_act, trail_offset=i_trail_dist)
+    bars_since_trade := 0
+
+if mr_short and can_trade and strategy.position_size == 0
+    stop_price = close + i_mr_stop
+    target_price = close - i_mr_target
+    strategy.entry("MR_Short", strategy.short)
+    strategy.exit("MR_S_Exit", "MR_Short", stop=stop_price, limit=target_price,
+                  trail_points=i_mr_trail_act, trail_offset=i_trail_dist)
+    bars_since_trade := 0
+
+// Trend entries
+if tr_long and can_trade and strategy.position_size == 0
+    stop_price = close - i_tr_stop
+    target_price = close + i_tr_target
+    strategy.entry("TR_Long", strategy.long)
+    strategy.exit("TR_L_Exit", "TR_Long", stop=stop_price, limit=target_price,
+                  trail_points=i_tr_trail_act, trail_offset=i_trail_dist)
+    bars_since_trade := 0
+
+if tr_short and can_trade and strategy.position_size == 0
+    stop_price = close + i_tr_stop
+    target_price = close - i_tr_target
+    strategy.entry("TR_Short", strategy.short)
+    strategy.exit("TR_S_Exit", "TR_Short", stop=stop_price, limit=target_price,
+                  trail_points=i_tr_trail_act, trail_offset=i_trail_dist)
+    bars_since_trade := 0
+
+// Track consecutive losses
+if strategy.closedtrades > 0
+    last_trade_pnl = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    if ta.change(strategy.closedtrades) > 0
+        if last_trade_pnl < 0
+            consec_losses += 1
+        else
+            consec_losses := 0
+
+// Reset circuit breaker on new day
+if is_new_day
+    consec_losses := math.max(0, consec_losses - 1)
+
+// =============================================================================
+// VISUALS
+// =============================================================================
+
+// --- Regime Background ---
+regime_color = is_mean_revert ? color.new(color.blue, 88) :
+               is_trending ? color.new(color.orange, 88) :
+               color.new(color.gray, 93)
+bgcolor(i_show_regime ? regime_color : na, title="Regime BG")
+
+// --- VWAP + Bands ---
+plot(i_show_vwap ? vwap_val : na, "VWAP", color=color.new(color.yellow, 0), linewidth=2)
+p_vu1 = plot(i_show_vwap ? vwap_upper1 : na, "VWAP +1.5σ", color=color.new(color.red, 60))
+p_vl1 = plot(i_show_vwap ? vwap_lower1 : na, "VWAP -1.5σ", color=color.new(color.green, 60))
+p_vu2 = plot(i_show_vwap ? vwap_upper2 : na, "VWAP +2σ", color=color.new(color.red, 40))
+p_vl2 = plot(i_show_vwap ? vwap_lower2 : na, "VWAP -2σ", color=color.new(color.green, 40))
+
+// --- EMAs ---
+plot(i_show_emas ? ema_fast : na, "EMA Fast", color=color.new(color.lime, 20), linewidth=1)
+plot(i_show_emas ? ema_mid : na, "EMA Mid", color=color.new(color.orange, 20), linewidth=1)
+plot(i_show_emas ? ema_slow : na, "EMA Slow", color=color.new(color.red, 20), linewidth=2)
+
+// --- Bollinger Bands ---
+plot(i_show_vwap ? bb_upper : na, "BB Upper", color=color.new(color.purple, 60), style=plot.style_circles)
+plot(i_show_vwap ? bb_lower : na, "BB Lower", color=color.new(color.purple, 60), style=plot.style_circles)
+
+// --- Entry Signals ---
+plotshape(i_show_signals and mr_long and can_trade and strategy.position_size == 0,
+          "MR Long", shape.labelup, location.belowbar,
+          color=color.new(color.blue, 0), text="MR▲", textcolor=color.white, size=size.small)
+
+plotshape(i_show_signals and mr_short and can_trade and strategy.position_size == 0,
+          "MR Short", shape.labeldown, location.abovebar,
+          color=color.new(color.blue, 0), text="MR▼", textcolor=color.white, size=size.small)
+
+plotshape(i_show_signals and tr_long and can_trade and strategy.position_size == 0,
+          "TR Long", shape.labelup, location.belowbar,
+          color=color.new(color.orange, 0), text="TR▲", textcolor=color.white, size=size.small)
+
+plotshape(i_show_signals and tr_short and can_trade and strategy.position_size == 0,
+          "TR Short", shape.labeldown, location.abovebar,
+          color=color.new(color.orange, 0), text="TR▼", textcolor=color.white, size=size.small)
+
+// --- Circuit Breaker Warning ---
+plotshape(circuit_breaker and not circuit_breaker[1], "Circuit Breaker",
+          shape.xcross, location.abovebar, color=color.red, size=size.large)
+
+// =============================================================================
+// INFO TABLE
+// =============================================================================
+
+if i_show_table and barstate.islast
+    var table info = table.new(position.top_right, 2, 14, bgcolor=color.new(color.black, 20),
+                               border_color=color.gray, border_width=1)
+
+    // Header
+    table.cell(info, 0, 0, "MNQ EVAL v2.2", text_color=color.white,
+               text_size=size.normal, bgcolor=color.new(color.blue, 30))
+    table.cell(info, 1, 0, "", bgcolor=color.new(color.blue, 30))
+
+    // Regime
+    regime_text = is_mean_revert ? "MEAN REVERT" : is_trending ? "TRENDING" : "CHOPPY"
+    regime_clr = is_mean_revert ? color.blue : is_trending ? color.orange : color.gray
+    table.cell(info, 0, 1, "Regime", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 1, regime_text, text_color=regime_clr, text_size=size.small)
+
+    // Indicators
+    table.cell(info, 0, 2, "Eff Ratio", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 2, str.tostring(er, "#.###"), text_color=color.white, text_size=size.small)
+
+    table.cell(info, 0, 3, "AutoCorr", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 3, str.tostring(autocorr, "#.###"), text_color=color.white, text_size=size.small)
+
+    table.cell(info, 0, 4, "ATR Ratio", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 4, str.tostring(atr_ratio, "#.##"), text_color=color.white, text_size=size.small)
+
+    table.cell(info, 0, 5, "VWAP Z", text_color=color.white, text_size=size.small)
+    z_clr = math.abs(vwap_z) > 1.2 ? color.lime : color.white
+    table.cell(info, 1, 5, str.tostring(vwap_z, "#.##"), text_color=z_clr, text_size=size.small)
+
+    table.cell(info, 0, 6, "RSI(14)", text_color=color.white, text_size=size.small)
+    rsi_clr = rsi_val < 35 ? color.green : rsi_val > 65 ? color.red : color.white
+    table.cell(info, 1, 6, str.tostring(rsi_val, "#.#"), text_color=rsi_clr, text_size=size.small)
+
+    table.cell(info, 0, 7, "RSI(7)", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 7, str.tostring(rsi_fast, "#.#"), text_color=color.white, text_size=size.small)
+
+    table.cell(info, 0, 8, "Confidence", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 8, str.tostring(signal_conf, "#.##"), text_color=color.white, text_size=size.small)
+
+    // Scores
+    table.cell(info, 0, 9, "MR Score", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 9, str.tostring(mr_score, "#.#"), text_color=color.blue, text_size=size.small)
+
+    table.cell(info, 0, 10, "TR Score", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 10, str.tostring(tr_score, "#.#"), text_color=color.orange, text_size=size.small)
+
+    // Session
+    sess_text = in_open ? "OPEN ✅" : in_midday ? "MIDDAY ✅" : in_close ? "CLOSE ✅" : "OFF ❌"
+    sess_clr = in_session ? color.lime : color.red
+    table.cell(info, 0, 11, "Session", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 11, sess_text, text_color=sess_clr, text_size=size.small)
+
+    // Consec losses
+    cl_clr = consec_losses >= 2 ? color.red : color.white
+    table.cell(info, 0, 12, "Consec Loss", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 12, str.tostring(consec_losses), text_color=cl_clr, text_size=size.small)
+
+    // Trade count
+    table.cell(info, 0, 13, "Total Trades", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 13, str.tostring(strategy.closedtrades), text_color=color.white, text_size=size.small)
